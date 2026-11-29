@@ -40,20 +40,26 @@ class _FakeResponse:
 
 
 class _Recorder:
-    """Records the last request issued through the faked requests module."""
+    """Records the requests issued through the faked requests module.
+
+    ``response`` is either a fixed response or a callable taking the JSON body and
+    returning one (to answer each fetch batch with matching results).
+    """
 
     last = {}
+    calls = []
 
     def __init__(self, response):
         self._response = response
+        _Recorder.calls = []
 
     def post(self, url, json=None, headers=None, timeout=None):
         _Recorder.last = {"method": "POST", "url": url, "json": json, "headers": headers}
-        return self._response
+        _Recorder.calls.append(_Recorder.last)
+        return self._response(json) if callable(self._response) else self._response
 
-    def get(self, url, params=None, headers=None, timeout=None):
-        _Recorder.last = {"method": "GET", "url": url, "params": params, "headers": headers}
-        return self._response
+    def get(self, *_a, **_k):
+        raise AssertionError("no component should issue a GET request")
 
 
 @pytest.fixture(autouse=True)
@@ -353,12 +359,70 @@ def test_search_content_falls_back_to_description_then_title(monkeypatch):
     assert out["documents"][0].content == "OnlyTitle"
 
 
-def test_search_top_k_limits_client_side(monkeypatch):
+def test_search_top_k_sends_max_results(monkeypatch):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch(top_k=3).run(query="q")
+    assert _Recorder.last["json"]["max_results"] == 3
+
+
+def test_search_without_top_k_omits_max_results(monkeypatch):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(query="q")
+    assert "max_results" not in _Recorder.last["json"]
+
+
+def test_search_top_k_still_trims_an_oversized_response(monkeypatch):
     body = {"results": [{"url": f"https://e{i}.com", "description": f"d{i}"} for i in range(5)]}
     _patch(monkeypatch, _FakeResponse(json_body=body))
     out = KeenableWebSearch(top_k=2).run(query="q")
     assert len(out["documents"]) == 2
     assert len(out["links"]) == 2
+
+
+def test_search_exclude_domains_sent_cleaned(monkeypatch):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(query="q", exclude_domains=[" github.com ", "", "  ", "reddit.com"])
+    assert _Recorder.last["json"]["exclude_domains"] == ["github.com", "reddit.com"]
+
+
+@pytest.mark.parametrize("value", [None, [], ["", "  "], ""])
+def test_search_blank_exclude_domains_not_sent(monkeypatch, value):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(query="q", exclude_domains=value)
+    assert "exclude_domains" not in _Recorder.last["json"]
+
+
+def test_search_exclude_domains_bare_string_is_one_host(monkeypatch):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(query="q", exclude_domains="github.com")
+    assert _Recorder.last["json"]["exclude_domains"] == ["github.com"]
+
+
+def test_search_too_many_exclude_domains_rejected_before_request(monkeypatch):
+    _Recorder.last = {}
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    with pytest.raises(KeenableError, match="2000"):
+        KeenableWebSearch().run(query="q", exclude_domains=[f"d{i}.com" for i in range(2001)])
+    assert _Recorder.last == {}
+
+
+def test_search_query_time_and_date_filters_sent(monkeypatch):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(
+        query="q", query_time="2026-06-01", published_after="7d", published_before=" 2026-05-01 "
+    )
+    sent = _Recorder.last["json"]
+    assert sent["query_time"] == "2026-06-01"
+    assert sent["published_after"] == "7d"
+    assert sent["published_before"] == "2026-05-01"
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_search_blank_string_filters_not_sent(monkeypatch, value):
+    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
+    KeenableWebSearch().run(query="q", query_time=value, site=value, published_after=value)
+    sent = _Recorder.last["json"]
+    assert {"query_time", "site", "published_after"}.isdisjoint(sent)
 
 
 def test_search_default_mode_and_site(monkeypatch):
@@ -405,12 +469,6 @@ def test_search_objective_at_limit_counts_code_points(monkeypatch):
     assert len(_Recorder.last["json"]["objective"]) == 1000
 
 
-def test_search_no_max_results_in_payload(monkeypatch):
-    _patch(monkeypatch, _FakeResponse(json_body={"results": []}))
-    KeenableWebSearch(top_k=3).run(query="q")
-    assert "max_results" not in _Recorder.last["json"]
-
-
 def test_search_bad_payload_raises(monkeypatch):
     _patch(monkeypatch, _FakeResponse(json_body={"unexpected": True}))
     with pytest.raises(KeenableError):
@@ -439,29 +497,159 @@ def test_search_keyed_endpoint(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+def _pages(**page):
+    """Answer each fetch request with one successful page per requested URL."""
+
+    def respond(body):
+        results = [{"url": u, "content": f"body of {u}", **page} for u in body["urls"]]
+        return _FakeResponse(json_body={"results": results})
+
+    return respond
+
+
 def test_fetch_returns_documents(monkeypatch):
-    _patch(monkeypatch, _FakeResponse(json_body={"url": "https://e.com", "title": "T", "content": "body"}))
+    body = {
+        "results": [
+            {
+                "url": "https://e.com",
+                "title": "T",
+                "content": "body",
+                "author": "A",
+                "image": "https://e.com/i.png",
+                "favicon": "https://e.com/favicon.ico",
+            }
+        ]
+    }
+    _patch(monkeypatch, _FakeResponse(json_body=body))
     out = KeenableFetcher().run(urls=["https://e.com"])
     docs = out["documents"]
     assert len(docs) == 1
     assert docs[0].content == "body"
+    assert docs[0].meta["url"] == "https://e.com"
     assert docs[0].meta["title"] == "T"
-    assert _Recorder.last["url"].endswith("/v1/fetch/public")
+    assert docs[0].meta["author"] == "A"
+    assert docs[0].meta["image"] == "https://e.com/i.png"
+    assert docs[0].meta["favicon"] == "https://e.com/favicon.ico"
+
+
+def test_fetch_keyless_posts_to_public_path(monkeypatch):
+    _patch(monkeypatch, _pages())
+    KeenableFetcher().run(urls=["https://e.com"])
+    sent = _Recorder.last
+    assert sent["method"] == "POST"
+    assert sent["url"].endswith("/v1/fetch/public")
+    assert sent["json"] == {"urls": ["https://e.com"]}
+    assert "X-API-Key" not in sent["headers"]
+    assert sent["headers"]["X-Keenable-Title"] == "Haystack"
 
 
 def test_fetch_keyed_path(monkeypatch):
     monkeypatch.setenv("KEENABLE_API_KEY", "secret")
-    _patch(monkeypatch, _FakeResponse(json_body={"content": "x"}))
+    _patch(monkeypatch, _pages())
     KeenableFetcher().run(urls=["https://e.com"])
-    assert _Recorder.last["url"].endswith("/v1/fetch")
-    assert _Recorder.last["headers"]["X-API-Key"] == "secret"
+    sent = _Recorder.last
+    assert sent["method"] == "POST"
+    assert sent["url"].endswith("/v1/fetch")
+    assert not sent["url"].endswith("/public")
+    assert sent["json"] == {"urls": ["https://e.com"]}
+    assert sent["headers"]["X-API-Key"] == "secret"
+
+
+def test_fetch_batches_urls_and_keeps_order(monkeypatch):
+    urls = [f"https://e{i}.com" for i in range(25)]
+    _patch(monkeypatch, _pages())
+    out = KeenableFetcher().run(urls=urls)
+    assert [len(c["json"]["urls"]) for c in _Recorder.calls] == [20, 5]
+    assert [d.meta["url"] for d in out["documents"]] == urls
+    assert out["documents"][24].content == "body of https://e24.com"
+
+
+def test_fetch_repeated_url_sent_once_returned_per_occurrence(monkeypatch):
+    _patch(monkeypatch, _pages())
+    out = KeenableFetcher().run(urls=["https://a.com", "https://b.com", "https://a.com"])
+    assert _Recorder.last["json"] == {"urls": ["https://a.com", "https://b.com"]}
+    assert [d.meta["url"] for d in out["documents"]] == [
+        "https://a.com",
+        "https://b.com",
+        "https://a.com",
+    ]
+
+
+def test_fetch_empty_urls_sends_nothing(monkeypatch):
+    _patch(monkeypatch, _pages())
+    assert KeenableFetcher().run(urls=[]) == {"documents": []}
+    assert _Recorder.calls == []
+
+
+def _one_ok_one_failed(_body):
+    return _FakeResponse(
+        json_body={
+            "results": [
+                {"url": "https://good.com", "content": "ok"},
+                {"url": "https://gone.com", "error": {"status": 404, "message": "page not found"}},
+            ]
+        }
+    )
+
+
+def test_fetch_page_error_skipped_by_default(monkeypatch):
+    _patch(monkeypatch, _one_ok_one_failed)
+    out = KeenableFetcher().run(urls=["https://good.com", "https://gone.com"])
+    assert [d.content for d in out["documents"]] == ["ok"]
+
+
+def test_fetch_page_error_raises_when_configured(monkeypatch):
+    _patch(monkeypatch, _one_ok_one_failed)
+    with pytest.raises(KeenableError, match="404.*page not found"):
+        KeenableFetcher(raise_on_failure=True).run(urls=["https://good.com", "https://gone.com"])
+
+
+def test_fetch_page_error_redacts_echoed_key(monkeypatch):
+    key = "sk-page-error-leak"
+    body = {
+        "results": [{"url": "https://e.com", "error": {"status": 500, "message": f"key={key}"}}]
+    }
+    _patch(monkeypatch, _FakeResponse(json_body=body))
+    with pytest.raises(KeenableError) as exc:
+        KeenableFetcher(api_key=Secret.from_token(key), raise_on_failure=True).run(
+            urls=["https://e.com"]
+        )
+    assert key not in str(exc.value)
+    assert "***" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"results": []}, {"results": None}, {"results": ["not a dict"]}, {"unexpected": True}],
+)
+def test_fetch_malformed_response(monkeypatch, body):
+    _patch(monkeypatch, _FakeResponse(json_body=body))
+    assert KeenableFetcher().run(urls=["https://e.com"]) == {"documents": []}
+    with pytest.raises(KeenableError):
+        KeenableFetcher(raise_on_failure=True).run(urls=["https://e.com"])
+
+
+def test_fetch_failed_request_skips_its_batch_only(monkeypatch):
+    def respond(body):
+        if len(body["urls"]) == 20:
+            return _FakeResponse(status_code=429, json_body={"message": "slow down"})
+        return _pages()(body)
+
+    _patch(monkeypatch, respond)
+    urls = [f"https://e{i}.com" for i in range(22)]
+    out = KeenableFetcher().run(urls=urls)
+    assert [d.meta["url"] for d in out["documents"]] == urls[20:]
+    with pytest.raises(KeenableError, match="429"):
+        KeenableFetcher(raise_on_failure=True).run(urls=urls)
 
 
 def test_fetch_skips_bad_urls_by_default(monkeypatch):
-    _patch(monkeypatch, _FakeResponse(json_body={"content": "ok"}))
+    _patch(monkeypatch, _pages())
     out = KeenableFetcher().run(urls=["ftp://e.com/x", "http://127.0.0.1/x", "https://good.com"])
     assert len(out["documents"]) == 1
-    assert out["documents"][0].content == "ok"
+    assert out["documents"][0].meta["url"] == "https://good.com"
+    # Rejected URLs never reach the API.
+    assert _Recorder.last["json"] == {"urls": ["https://good.com"]}
 
 
 @pytest.mark.parametrize("bad_url", ["ftp://e.com/x", "http://127.0.0.1/x", "not-a-url"])
@@ -471,13 +659,13 @@ def test_fetch_raises_on_failure_when_configured(bad_url):
 
 
 def test_fetch_skips_non_keenable_errors_when_tolerant(monkeypatch):
-    # raise_on_failure=False must keep the batch alive even if a non-KeenableError
+    # raise_on_failure=False must keep the run alive even if a non-KeenableError
     # escapes the transport (contract: one bad URL never fails the whole batch).
     def boom(*_a, **_k):
         raise RuntimeError("unexpected")
 
     f = KeenableFetcher()
-    monkeypatch.setattr(f, "_fetch_one", boom)
+    monkeypatch.setattr(f, "_fetch_batch", boom)
     assert f.run(urls=["https://good.com"]) == {"documents": []}
 
 
@@ -489,7 +677,12 @@ def test_non_positive_timeout_rejected(bad_timeout):
         KeenableFetcher(timeout=bad_timeout)
 
 
-@pytest.mark.parametrize("bad_top_k", [0, -1])
-def test_non_positive_top_k_rejected(bad_top_k):
+@pytest.mark.parametrize("bad_top_k", [0, -1, 51, 2.5, True])
+def test_out_of_range_top_k_rejected(bad_top_k):
     with pytest.raises(ValueError):
         KeenableWebSearch(top_k=bad_top_k)
+
+
+@pytest.mark.parametrize("top_k", [1, 50])
+def test_top_k_bounds_accepted(top_k):
+    assert KeenableWebSearch(top_k=top_k).top_k == top_k

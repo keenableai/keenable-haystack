@@ -41,7 +41,7 @@ def run_search_and_fetch(label: str, api_key: Secret | None) -> None:
     docs, links = out["documents"], out["links"]
     _check(len(docs) > 0, f"search returned {len(docs)} document(s)")
     _check(len(links) > 0, f"search returned {len(links)} link(s)")
-    _check(len(docs) <= 3, "top_k=3 respected client-side")
+    _check(len(docs) <= 3, "top_k=3 respected")
     _check(all(d.content is not None for d in docs), "documents carry content")
     print(f"       first link: {links[0]}")
 
