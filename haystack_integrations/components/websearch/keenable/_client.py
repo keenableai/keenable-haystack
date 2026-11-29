@@ -159,6 +159,17 @@ def _redact(text: str, api_key: str | None) -> str:
     return text.replace(api_key, "***") if api_key else text
 
 
+def _api_error(status: int, detail: str, api_key: str | None) -> KeenableError:
+    """Build the readable :class:`KeenableError` for an API error status."""
+    detail = _redact(detail[:200], api_key)
+    label = {
+        401: "Keenable authentication failed (401)",
+        402: "Keenable: insufficient credits (402)",
+        429: "Keenable rate limit exceeded (429)",
+    }.get(status, f"Keenable API error ({status})")
+    return KeenableError(f"{label}: {detail}" if detail else label)
+
+
 def _raise_for_status(response: requests.Response, api_key: str | None) -> None:
     """Map a non-2xx Keenable response to a readable :class:`KeenableError`."""
     if response.ok:
@@ -170,13 +181,7 @@ def _raise_for_status(response: requests.Response, api_key: str | None) -> None:
             detail = str(body.get("message") or body.get("error") or body.get("detail") or "")
     except ValueError:
         detail = (response.text or "").strip()
-    detail = _redact(detail[:200], api_key)
-    label = {
-        401: "Keenable authentication failed (401)",
-        402: "Keenable: insufficient credits (402)",
-        429: "Keenable rate limit exceeded (429)",
-    }.get(response.status_code, f"Keenable API error ({response.status_code})")
-    raise KeenableError(f"{label}: {detail}" if detail else label)
+    raise _api_error(response.status_code, detail, api_key)
 
 
 def _decode(response: requests.Response, api_key: str | None) -> dict[str, Any]:
@@ -219,14 +224,39 @@ def keenable_post(
     return _decode(response, api_key)
 
 
-def keenable_get(
-    public_path: str, keyed_path: str, params: dict[str, Any], api_key: str | None, timeout: float
-) -> dict[str, Any]:
-    """GET the keyed or keyless endpoint with query ``params``; return the body."""
-    path = keyed_path if api_key else public_path
-    url = f"{resolve_base_url()}{path}"
-    try:
-        response = requests.get(url, params=params, headers=_headers(api_key), timeout=timeout)
-    except requests.RequestException as e:
-        raise _transport_error(e, api_key) from e
-    return _decode(response, api_key)
+# POST /v1/fetch takes up to this many URLs per call, and a call counts as one
+# request toward the rate limit however many URLs it carries.
+FETCH_BATCH_SIZE = 20
+
+
+def keenable_fetch(urls: list[str], api_key: str | None, timeout: float) -> list[dict[str, Any]]:
+    """Read pages with ``POST /v1/fetch``, or ``POST /v1/fetch/public`` without a key.
+
+    Returns one result dict per URL, in request order. A page that could not be
+    read comes back as a dict with an ``error`` field; pass it to
+    :func:`fetch_page_error`. ``urls`` must be distinct and at most
+    :data:`FETCH_BATCH_SIZE` long (the API's limits).
+    """
+    data = keenable_post("/v1/fetch/public", "/v1/fetch", {"urls": urls}, api_key, timeout)
+    results = data.get("results")
+    if (
+        not isinstance(results, list)
+        or len(results) != len(urls)
+        or not all(isinstance(page, dict) for page in results)
+    ):
+        msg = f"Unexpected response from the Keenable fetch API: {_redact(repr(data)[:200], api_key)}"
+        raise KeenableError(msg)
+    return results
+
+
+def fetch_page_error(page: dict[str, Any], api_key: str | None) -> KeenableError | None:
+    """The :class:`KeenableError` for a page the fetch API could not read, else ``None``."""
+    error = page.get("error")
+    if not error:
+        return None
+    if isinstance(error, dict):
+        status = error.get("status")
+        status = status if isinstance(status, int) else 500
+        detail = str(error.get("message") or error.get("error") or "")
+        return _api_error(status, detail, api_key)
+    return _api_error(500, str(error), api_key)
